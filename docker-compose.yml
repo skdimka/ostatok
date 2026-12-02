@@ -1,0 +1,20 @@
+# Окружение для разработки. Продакшен-compose появится вместе с деплоем.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ostatok
+      POSTGRES_PASSWORD: ostatok
+      POSTGRES_DB: ostatok
+    ports:
+      - '5432:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ostatok']
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:

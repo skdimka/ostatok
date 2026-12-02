@@ -1,0 +1,20 @@
+node_modules/
+dist/
+.env
+.env.*
+.DS_Store
+.idea/
+coverage/
+.turbo/
+!.env.example
+
+# Продакшен
+deploy/.env
+deploy/backups/
+
+# Реальные данные не коммитим: выписки, выгрузки таблиц, дампы базы
+*.xlsx
+*.pdf
+*.csv
+*.sql.gz
+*.dump

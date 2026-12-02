@@ -1,0 +1,11 @@
+# Тестовые значения в примерах окружения и тестах — не секреты
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Учебные значения: .env.example и тесты"
+paths = [
+  '''(^|/)\.env\.example$''',
+  '''(^|/)test/''',
+  '''\.test\.ts$''',
+]

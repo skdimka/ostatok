@@ -1,0 +1,542 @@
+// Схема v0.1. Решения — в docs/spec.md.
+// Деньги — BigInt в копейках. Даты без времени — @db.Date ('YYYY-MM-DD').
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Пользователи и бюджеты ────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  email        String   @unique
+  name         String?
+  passwordHash String?
+  createdAt    DateTime @default(now())
+
+  memberships  BudgetMember[]
+  sessions     Session[]
+  transactions Transaction[]
+  wishVotes    WishVote[]
+}
+
+model Session {
+  id               String    @id @default(uuid(7)) @db.Uuid
+  userId           String    @db.Uuid
+  refreshTokenHash String    @unique
+  userAgent        String?
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+enum BudgetKind {
+  personal
+  shared
+}
+
+enum MemberRole {
+  owner
+  editor
+  viewer
+}
+
+/// Всё ниже принадлежит бюджету, а не пользователю: так добавится общий бюджет.
+model Budget {
+  id        String     @id @default(uuid(7)) @db.Uuid
+  kind      BudgetKind @default(personal)
+  name      String
+  currency  String     @default("RUB") @db.Char(3)
+  /// Часовой пояс для «сегодня»: смена периода в день ЗП, даты операций.
+  timezone  String     @default("Europe/Moscow")
+  createdAt DateTime   @default(now())
+
+  members          BudgetMember[]
+  accounts         Account[]
+  categories       Category[]
+  incomeTypes      IncomeType[]
+  scheduleVersions PeriodScheduleVersion[]
+  periodOverrides  PeriodOverride[]
+  planItems        PlanItem[]
+  incomePlanItems  IncomePlanItem[]
+  transactions     Transaction[]
+  reconciliations  Reconciliation[]
+  periodCloses     PeriodClose[]
+  goals            Goal[]
+  rules            CategorizationRule[]
+  planTemplates    PlanTemplate[]
+  invites          Invite[]
+  wishes           Wish[]
+  sheetSync        SheetSync?
+  sheetSyncJobs    SheetSyncJob[]
+}
+
+model BudgetMember {
+  budgetId String     @db.Uuid
+  userId   String     @db.Uuid
+  role     MemberRole
+  joinedAt DateTime   @default(now())
+
+  budget Budget @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([budgetId, userId])
+  @@index([userId])
+}
+
+// ─── Счета ─────────────────────────────────────────────────────────────────
+
+enum AccountType {
+  card
+  cash
+  savings
+  credit
+}
+
+model Account {
+  id                 String      @id @default(uuid(7)) @db.Uuid
+  budgetId           String      @db.Uuid
+  name               String
+  type               AccountType
+  currency           String      @default("RUB") @db.Char(3)
+  /// Баланс на initialDate; дальше баланс = initialBalance + Σ операций.
+  initialBalance     BigInt      @default(0)
+  initialDate        DateTime    @db.Date
+  /// Учитывать в «Деньги сейчас». Накопительный по умолчанию — нет.
+  includeInRemainder Boolean     @default(true)
+  /// Номер договора в банке (из шапки выписки): по нему узнаём переводы между своими счетами.
+  bankRef            String?
+  archivedAt         DateTime?
+
+  budget          Budget           @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  transactions    Transaction[]
+  reconciliations Reconciliation[]
+  goals           Goal[]
+
+  @@index([budgetId])
+}
+
+// ─── Категории, статьи, типы доходов ───────────────────────────────────────
+
+model Category {
+  id         String    @id @default(uuid(7)) @db.Uuid
+  budgetId   String    @db.Uuid
+  name       String
+  icon       String?
+  /// Порядок оплаты на главной.
+  payOrder   Int
+  /// Переносить неоплаченное в следующий период.
+  carryOver  Boolean   @default(false)
+  /// Служебная категория: «unsorted» — «Не разобрано» (операции из выписок без ответа).
+  system     String?
+  archivedAt DateTime?
+
+  budget       Budget               @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  articles     Article[]
+  planItems    PlanItem[]
+  transactions Transaction[]
+  rules        CategorizationRule[]
+  templates    PlanTemplate[]
+
+  @@index([budgetId, payOrder])
+}
+
+/// Необязательный второй уровень.
+model Article {
+  id         String    @id @default(uuid(7)) @db.Uuid
+  categoryId String    @db.Uuid
+  name       String
+  archivedAt DateTime?
+
+  category     Category             @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  planItems    PlanItem[]
+  transactions Transaction[]
+  rules        CategorizationRule[]
+  templates    PlanTemplate[]
+
+  @@index([categoryId])
+}
+
+model IncomeType {
+  id         String    @id @default(uuid(7)) @db.Uuid
+  budgetId   String    @db.Uuid
+  name       String
+  /// Зарплата, премия — «ожидается». Подработка, кэшбэк — план как цель.
+  guaranteed Boolean   @default(false)
+  /// false — деньги приходят, но это не заработок (рассрочка, займ): в отчётах не доход.
+  earning    Boolean   @default(true)
+  /// Служебный тип: «unsorted» — поступления из выписок без ответа.
+  system     String?
+  archivedAt DateTime?
+
+  budget       Budget           @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  planItems    IncomePlanItem[]
+  transactions Transaction[]
+
+  @@index([budgetId])
+}
+
+// ─── Периоды ───────────────────────────────────────────────────────────────
+
+enum ScheduleKind {
+  monthly
+  semiMonthly
+  calendarMonth
+}
+
+enum PaydayShift {
+  before
+  after
+  none
+}
+
+/// Версия графика выплат. Смена графика — новая версия, прошлые периоды не меняются.
+model PeriodScheduleVersion {
+  id            String       @id @default(uuid(7)) @db.Uuid
+  budgetId      String       @db.Uuid
+  kind          ScheduleKind
+  day1          Int?
+  day2          Int?
+  shift         PaydayShift  @default(before)
+  calendar      String       @default("RU")
+  effectiveFrom DateTime     @db.Date
+  createdAt     DateTime     @default(now())
+
+  budget Budget @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+
+  @@unique([budgetId, effectiveFrom])
+}
+
+/// ЗП пришла не по правилу: номинальная дата → фактическая.
+model PeriodOverride {
+  budgetId    String   @db.Uuid
+  nominalDate DateTime @db.Date
+  actualDate  DateTime @db.Date
+
+  budget Budget @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+
+  @@id([budgetId, nominalDate])
+}
+
+/// Производственный календарь: праздники (isWorkday = false) и рабочие выходные по переносу (true).
+model Holiday {
+  calendar  String
+  date      DateTime @db.Date
+  isWorkday Boolean  @default(false)
+
+  @@id([calendar, date])
+}
+
+// ─── План ──────────────────────────────────────────────────────────────────
+
+/// План расходов на период. periodKey — номинальная дата начала периода.
+/// Уникальность (budget, period, category, article) с NULLS NOT DISTINCT — в миграции.
+model PlanItem {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  budgetId    String   @db.Uuid
+  periodKey   DateTime @db.Date
+  categoryId  String   @db.Uuid
+  articleId   String?  @db.Uuid
+  amount      BigInt
+  /// Сколько из amount перенесено из прошлого периода.
+  carriedOver BigInt   @default(0)
+
+  budget   Budget   @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  article  Article? @relation(fields: [articleId], references: [id], onDelete: Cascade)
+
+  @@index([budgetId, periodKey])
+}
+
+model IncomePlanItem {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  budgetId     String   @db.Uuid
+  periodKey    DateTime @db.Date
+  incomeTypeId String   @db.Uuid
+  amount       BigInt
+
+  budget     Budget     @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  incomeType IncomeType @relation(fields: [incomeTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([budgetId, periodKey, incomeTypeId])
+}
+
+// ─── Операции ──────────────────────────────────────────────────────────────
+
+enum TransactionSource {
+  manual
+  statement
+  reconciliation
+  import
+}
+
+/// Расход: amount < 0 и categoryId. Доход: amount > 0 и incomeTypeId.
+/// Перевод между своими счетами: две строки с общим transferId, без категории и типа дохода.
+/// id генерирует клиент (UUID v7) — POST идемпотентен, офлайн-ввод без дублей.
+model Transaction {
+  id           String            @id @db.Uuid
+  budgetId     String            @db.Uuid
+  accountId    String            @db.Uuid
+  date         DateTime          @db.Date
+  amount       BigInt
+  categoryId   String?           @db.Uuid
+  articleId    String?           @db.Uuid
+  incomeTypeId String?           @db.Uuid
+  comment      String?
+  /// Общий id двух половин перевода (минус на одном счёте, плюс на другом).
+  transferId   String?           @db.Uuid
+  source       TransactionSource @default(manual)
+  authorId     String            @db.Uuid
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+  /// Мягкое удаление: клиенты узнают об удалении при синхронизации.
+  deletedAt    DateTime?
+
+  budget     Budget      @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  account    Account     @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  category   Category?   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  article    Article?    @relation(fields: [articleId], references: [id], onDelete: SetNull)
+  incomeType IncomeType? @relation(fields: [incomeTypeId], references: [id], onDelete: Restrict)
+  author     User        @relation(fields: [authorId], references: [id], onDelete: Restrict)
+
+  @@index([budgetId, date])
+  @@index([budgetId, updatedAt])
+  @@index([accountId])
+  @@index([transferId])
+}
+
+// ─── Сверка и закрытие периода ─────────────────────────────────────────────
+
+enum ReconciliationMethod {
+  manual
+  operations
+  statement
+  skip
+}
+
+/// Сверка счёта: сколько было по учёту, сколько в банке, чем закрыли разницу.
+model Reconciliation {
+  id                      String               @id @default(uuid(7)) @db.Uuid
+  budgetId                String               @db.Uuid
+  accountId               String               @db.Uuid
+  /// Период, при закрытии которого сверяли (null — сверка вне закрытия).
+  periodKey               DateTime?            @db.Date
+  method                  ReconciliationMethod
+  expected                BigInt
+  actual                  BigInt?
+  adjustmentTransactionId String?              @db.Uuid
+  createdById             String               @db.Uuid
+  createdAt               DateTime             @default(now())
+
+  budget  Budget  @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, createdAt])
+}
+
+/// Закрытый период: итоги на момент закрытия и решения о переносе.
+model PeriodClose {
+  budgetId   String   @db.Uuid
+  periodKey  DateTime @db.Date
+  income     BigInt
+  expense    BigInt
+  money      BigInt
+  carried    BigInt
+  saved      BigInt   @default(0)
+  /// Что перенесли: [{ categoryId, articleId, amount }].
+  carry      Json
+  closedById String   @db.Uuid
+  closedAt   DateTime @default(now())
+
+  budget Budget @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+
+  @@id([budgetId, periodKey])
+}
+
+// ─── Цели ──────────────────────────────────────────────────────────────────
+
+enum GoalKind {
+  goal
+  jar
+  debt
+}
+
+/// Цель, копилка или долг. Прогресс не хранится — считается из операций:
+/// - накоплено = баланс счёта (accountId) или сумма расходов в строке (categoryId/articleId);
+/// - копилка: «потрачено» — расходы в строке spendCategoryId/spendArticleId;
+/// - долг: выплачено — расходы в строке с момента создания.
+model Goal {
+  id              String    @id @default(uuid(7)) @db.Uuid
+  budgetId        String    @db.Uuid
+  kind            GoalKind
+  name            String
+  icon            String?
+  target          BigInt?
+  deadline        DateTime? @db.Date
+  accountId       String?   @db.Uuid
+  categoryId      String?   @db.Uuid
+  articleId       String?   @db.Uuid
+  spendCategoryId String?   @db.Uuid
+  spendArticleId  String?   @db.Uuid
+  /// Для долга: сколько оставалось на момент создания (выплаты считаются после).
+  startedAt       DateTime  @default(now()) @db.Date
+  archivedAt      DateTime?
+  createdAt       DateTime  @default(now())
+
+  budget  Budget   @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  account Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  @@index([budgetId])
+}
+
+// ─── Правила автокатегорий ─────────────────────────────────────────────────
+
+/// Если в комментарии (или описании из выписки) встречается pattern — подставляем строку.
+model CategorizationRule {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  budgetId   String   @db.Uuid
+  /// В нижнем регистре, ищется как подстрока.
+  pattern    String
+  categoryId String   @db.Uuid
+  articleId  String?  @db.Uuid
+  createdAt  DateTime @default(now())
+
+  budget   Budget   @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  article  Article? @relation(fields: [articleId], references: [id], onDelete: Cascade)
+
+  @@unique([budgetId, pattern])
+}
+
+// ─── Шаблоны плана ─────────────────────────────────────────────────────────
+
+enum Recurrence {
+  period
+  month
+  day
+  year
+}
+
+enum MonthSplit {
+  even
+  first
+  second
+  custom
+}
+
+/// Регулярная строка плана: «Квартира 26 000 в месяц, поровну на две ЗП».
+model PlanTemplate {
+  id          String     @id @default(uuid(7)) @db.Uuid
+  budgetId    String     @db.Uuid
+  categoryId  String     @db.Uuid
+  articleId   String?    @db.Uuid
+  amount      BigInt
+  recurrence  Recurrence
+  split       MonthSplit @default(even)
+  /// Для split = custom: сколько в первый период месяца, остальное — во второй.
+  firstAmount BigInt?
+  /// Для «в год»: месяц платежа 1–12.
+  month       Int?
+  createdAt   DateTime   @default(now())
+
+  budget   Budget   @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  article  Article? @relation(fields: [articleId], references: [id], onDelete: Cascade)
+
+  @@index([budgetId])
+}
+
+// ─── Общий бюджет ──────────────────────────────────────────────────────────
+
+/// Приглашение по ссылке. Храним только хэш токена; ссылка одноразовая.
+model Invite {
+  id           String     @id @default(uuid(7)) @db.Uuid
+  budgetId     String     @db.Uuid
+  tokenHash    String     @unique
+  role         MemberRole
+  createdById  String     @db.Uuid
+  expiresAt    DateTime
+  acceptedAt   DateTime?
+  acceptedById String?    @db.Uuid
+  createdAt    DateTime   @default(now())
+
+  budget Budget @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+
+  @@index([budgetId])
+}
+
+enum WishStatus {
+  open
+  bought
+  dropped
+}
+
+/// Желание в общем бюджете: цена, приоритет, голоса участников.
+model Wish {
+  id          String     @id @default(uuid(7)) @db.Uuid
+  budgetId    String     @db.Uuid
+  title       String
+  price       BigInt?
+  /// 1 — высокий, 2 — средний, 3 — когда-нибудь.
+  priority    Int        @default(2)
+  status      WishStatus @default(open)
+  createdById String     @db.Uuid
+  createdAt   DateTime   @default(now())
+
+  budget Budget     @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  votes  WishVote[]
+
+  @@index([budgetId])
+}
+
+model WishVote {
+  wishId String @db.Uuid
+  userId String @db.Uuid
+
+  wish Wish @relation(fields: [wishId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([wishId, userId])
+}
+
+// ─── Синхронизация с Google Таблицей ───────────────────────────────────────
+
+/// Куда отправлять операции: веб-приложение Apps Script в таблице пользователя.
+model SheetSync {
+  budgetId  String    @id @db.Uuid
+  url       String?
+  /// Общий секрет: скрипт в таблице принимает только запросы с ним.
+  secret    String
+  enabled   Boolean   @default(false)
+  lastOkAt  DateTime?
+  lastError String?
+  updatedAt DateTime  @updatedAt
+
+  budget Budget @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+}
+
+/// Очередь изменений операций. Пишет триггер в БД — ловит любой путь записи.
+model SheetSyncJob {
+  id            BigInt   @id @default(autoincrement())
+  budgetId      String   @db.Uuid
+  transactionId String   @db.Uuid
+  /// Значения до изменения (для поиска строки, у которой в таблице ещё нет id).
+  old           Json?
+  attempts      Int      @default(0)
+  nextAt        DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  budget Budget @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+
+  @@index([nextAt])
+}

@@ -1,0 +1,52 @@
+# Продакшен: docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+name: ostatok-prod
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ostatok
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?задайте DB_PASSWORD в deploy/.env}
+      POSTGRES_DB: ostatok
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ostatok']
+      interval: 5s
+      retries: 10
+
+  api:
+    build: { context: .., dockerfile: deploy/Dockerfile, target: api }
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: postgresql://ostatok:${DB_PASSWORD}@db:5432/ostatok
+      JWT_SECRET: ${JWT_SECRET:?задайте JWT_SECRET в deploy/.env}
+
+  web:
+    build: { context: .., dockerfile: deploy/Dockerfile, target: web }
+    restart: unless-stopped
+    depends_on: [api]
+    # Только локально: наружу выпускает Tailscale (или Caddy на VPS)
+    ports:
+      - '127.0.0.1:8080:8080'
+
+  # Бэкап раз в сутки, 14 последних — в deploy/backups
+  backup:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+    volumes:
+      - ./backups:/backups
+      - ./backup.sh:/backup.sh:ro
+    entrypoint: ['sh', '/backup.sh']
+
+volumes:
+  pgdata:

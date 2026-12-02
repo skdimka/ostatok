@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ostatok
+          POSTGRES_PASSWORD: ostatok
+          POSTGRES_DB: ostatok
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ostatok"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # Уязвимости в зависимостях, которые попадут на сервер
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run format:check
+      - run: npx turbo run typecheck test build
+
+  # Секреты в коде и истории: ключи, токены, пароли
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  // dev-сервер собирает в свою папку: `npm run build` чистит dist и не роняет запущенный API
+  "compilerOptions": { "outDir": "./.dev-dist" }
+}

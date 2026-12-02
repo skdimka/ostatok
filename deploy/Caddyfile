@@ -1,0 +1,28 @@
+# HTTPS снаружи делает Tailscale (tailscale serve) или Caddy на VPS — здесь обычный HTTP
+:8080 {
+	encode gzip
+	handle /api/* {
+		reverse_proxy api:4000
+	}
+	handle {
+		root * /srv
+		# Хэшированные файлы — надолго, index.html и sw.js — всегда свежие
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		@fresh path / /index.html /sw.js /manifest.webmanifest
+		header @fresh Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options DENY
+		# Всё только со своего адреса; инлайн-стили — для React style={…}
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+		Strict-Transport-Security "max-age=31536000"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy same-origin
+		-Server
+	}
+}
